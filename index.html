@@ -1230,144 +1230,194 @@ function getEffectiveEdges(){
   return derived;
 }
 
-function computeGroup(reId, edges){
-  edges = edges || gEdges;
-  const visited = new Set([reId]);
-  const queue = [reId];
-  while(queue.length){
-    const cur = queue.shift();
-    edges.forEach(e=>{
-      if(e.type!=='CONTROL') return;
-      let other=null;
-      if(e.from===cur) other=e.to; else if(e.to===cur) other=e.from;
-      if(other){
-        const node = nodeById(other);
-        if(node && node.kind==='entity' && !visited.has(other)){ visited.add(other); queue.push(other); }
-      }
-    });
+// ================= IAS 24 ANALYSIS ENGINE =================
+// Reads every layer of the structure. Control, joint control and significant influence
+// are traced through any number of intermediate entities, per IFRS 10 / IFRS 11 / IAS 28
+// (which IAS 24.9 adopts) and IAS 24.12 (an associate / JV includes its subsidiaries):
+//   control → control → …                    = control
+//   control chain with ONE joint-control link = joint control
+//   control chain with ONE sig-influence link = significant influence
+//   two or more non-control links in a path   = no automatic relationship
+// Only entities can be intermediate layers (a person cannot be owned or controlled).
+const REL_RANK = {CONTROL:3, JOINT_CONTROL:2, SIG_INFLUENCE:1};
+
+function buildRelEngine(edges){
+  const cache = {};
+  // Strongest effective (direct or indirect) relationship that `src` holds over every
+  // entity it reaches: { targetId: 'CONTROL' | 'JOINT_CONTROL' | 'SIG_INFLUENCE' }
+  function relFrom(src){
+    if(cache[src]) return cache[src];
+    const best = {};
+    const queue = [];
+    function visit(id, kind){
+      if(id===src) return;
+      const node = nodeById(id);
+      if(!node || node.kind!=='entity') return;
+      if(best[id] && REL_RANK[best[id]] >= REL_RANK[kind]) return;
+      best[id] = kind;
+      queue.push(id);
+    }
+    edges.forEach(e=>{ if(e.from===src && REL_RANK[e.type]) visit(e.to, e.type); });
+    while(queue.length){
+      const cur = queue.shift();
+      const curKind = best[cur];
+      edges.forEach(e=>{
+        if(e.from!==cur || !REL_RANK[e.type]) return;
+        if(e.type==='CONTROL') visit(e.to, curKind);          // passes through a subsidiary
+        else if(curKind==='CONTROL') visit(e.to, e.type);     // JV / associate held via a subsidiary
+        // otherwise two non-control links: stop
+      });
+    }
+    cache[src] = best;
+    return best;
   }
-  return visited;
-}
-function ancestorEntities(reId, edges){
-  // Every entity that controls or jointly controls reId, directly or through any number of
-  // intermediate layers (grandparent, great-grandparent, ...). Used both to find "the parent"
-  // for KMP/KMP-services tests, and to let indirect controllers reach down through the chain.
-  edges = edges || gEdges;
-  const visited = new Set();
-  const queue=[reId];
-  while(queue.length){
-    const cur = queue.shift();
-    edges.forEach(e=>{
-      if((e.type==='CONTROL'||e.type==='JOINT_CONTROL') && e.to===cur){
-        const node = nodeById(e.from);
-        if(node && node.kind==='entity' && !visited.has(e.from)){ visited.add(e.from); queue.push(e.from); }
-      }
-    });
+  function rel(src, target){ return relFrom(src)[target] || null; }
+
+  // Parents of an entity = every entity that controls it, directly or through any number of layers.
+  function parentsOf(id){
+    return new Set(gNodes.filter(n=>n.kind==='entity' && n.id!==id && rel(n.id, id)==='CONTROL').map(n=>n.id));
   }
-  return visited;
+  // Subsidiaries of an entity, at any depth.
+  function subsidiariesOf(id){
+    const m = relFrom(id);
+    return new Set(Object.keys(m).filter(t=>m[t]==='CONTROL'));
+  }
+  // Group = the entity, all its parents, and every subsidiary of any of them (fellow subsidiaries).
+  function groupOf(id){
+    const top = new Set([id, ...parentsOf(id)]);
+    const grp = new Set(top);
+    top.forEach(t=>subsidiariesOf(t).forEach(s=>grp.add(s)));
+    return grp;
+  }
+  return {rel, relFrom, parentsOf, subsidiariesOf, groupOf};
 }
 
 function analyze(reId){
   const edges = getEffectiveEdges();
+  const R = buildRelEngine(edges);
   const resultsMap = {};
   function add(nodeId, tag, reason){
     if(!nodeId || nodeId===reId) return;
     resultsMap[nodeId] = resultsMap[nodeId] || [];
     if(!resultsMap[nodeId].some(r=>r.tag===tag)) resultsMap[nodeId].push({tag, reason});
   }
+  const isPerson = id=>{ const n=nodeById(id); return !!n && n.kind==='person'; };
+  const isEntity = id=>{ const n=nodeById(id); return !!n && n.kind==='entity'; };
+  const persons  = gNodes.filter(n=>n.kind==='person').map(n=>n.id);
+  const entities = gNodes.filter(n=>n.kind==='entity').map(n=>n.id);
 
-  const group = computeGroup(reId, edges);
-  const parents = ancestorEntities(reId, edges); // every controlling entity above RE, any number of layers up
+  const parents = R.parentsOf(reId);   // every controlling entity above RE, any number of layers up
+  const group   = R.groupOf(reId);
 
-  // 9(a) tests — a person controlling ANY entity that itself controls RE (however many layers
-  // up the chain) controls RE indirectly, so 9(a)(i) checks reId AND every entity in `parents`.
-  const controlTargets = new Set([reId, ...parents]);
+  // ---- 9(a) persons ----
   const a1 = new Set(), a2 = new Set(), a3 = new Set();
+  persons.forEach(p=>{
+    const r = R.rel(p, reId);
+    if(r==='CONTROL' || r==='JOINT_CONTROL') a1.add(p);
+    else if(r==='SIG_INFLUENCE') a2.add(p);
+  });
   edges.forEach(e=>{
-    const p = nodeById(e.from);
-    if(!p || p.kind!=='person') return;
-    if((e.type==='CONTROL'||e.type==='JOINT_CONTROL') && controlTargets.has(e.to)) a1.add(e.from);
-    if(e.type==='SIG_INFLUENCE' && e.to===reId) a2.add(e.from);
-    if(e.type==='KMP' && (e.to===reId || parents.has(e.to))) a3.add(e.from);
+    if(e.type==='KMP' && isPerson(e.from) && (e.to===reId || parents.has(e.to))) a3.add(e.from);
   });
   a1.forEach(p=>add(p,'9(a)(i)','Controls or jointly controls the reporting entity, directly or through the ownership chain'));
-  a2.forEach(p=>add(p,'9(a)(ii)','Has significant influence over the reporting entity'));
+  a2.forEach(p=>add(p,'9(a)(ii)','Has significant influence over the reporting entity, directly or through the ownership chain'));
   a3.forEach(p=>add(p,'9(a)(iii)','Key management personnel of the reporting entity or of a parent of the reporting entity'));
 
-  const allA = new Set([...a1,...a2,...a3]);
+  // Close members of the family of a 9(a) person are themselves "a person identified in (a)".
+  function familyOf(set){
+    const fam = new Set();
+    edges.forEach(e=>{
+      if(e.type!=='CLOSE_FAMILY' || !isPerson(e.from) || !isPerson(e.to)) return;
+      if(set.has(e.from) && !set.has(e.to)) fam.add(e.to);
+      if(set.has(e.to) && !set.has(e.from)) fam.add(e.from);
+    });
+    return fam;
+  }
+  const coreA = new Set([...a1,...a2,...a3]);
+  const famA = familyOf(coreA);
+  famA.forEach(p=>add(p,'9(a)','Close family member of a person related under 9(a)'));
+  const allA  = new Set([...coreA, ...famA]);                  // persons identified in (a)
+  const allA1 = new Set([...a1, ...familyOf(a1)]);             // persons identified in (a)(i), incl. close family
 
-  edges.forEach(e=>{
-    if(e.type!=='CLOSE_FAMILY') return;
-    if(allA.has(e.from) && nodeById(e.to) && nodeById(e.to).kind==='person') add(e.to,'9(a)','Close family member of a person related under 9(a)');
-    if(allA.has(e.to) && nodeById(e.from) && nodeById(e.from).kind==='person') add(e.from,'9(a)','Close family member of a person related under 9(a)');
-  });
-
+  // ---- 9(b)(i) same group: parents, subsidiaries and fellow subsidiaries at every layer ----
   group.forEach(id=>{ if(id!==reId) add(id,'9(b)(i)','Member of the same group as the reporting entity'); });
 
-  edges.forEach(e=>{
-    if((e.type==='SIG_INFLUENCE'||e.type==='JOINT_CONTROL') && nodeById(e.from) && nodeById(e.to) && nodeById(e.from).kind==='entity' && nodeById(e.to).kind==='entity'){
-      if(group.has(e.from) && !group.has(e.to)) add(e.to,'9(b)(ii)','Associate or joint venture of the reporting entity or a group member');
-      if(group.has(e.to) && !group.has(e.from)) add(e.from,'9(b)(ii)','Associate or joint venture of the reporting entity or a group member');
-    }
+  // ---- 9(b)(ii) associate / JV of RE or of a group member, or RE is an associate / JV of the
+  // other entity or of a member of its group (IAS 24.12: includes subsidiaries of the associate / JV) ----
+  entities.forEach(y=>{
+    if(y===reId || group.has(y)) return;
+    const reIsInvestor = [...group].some(g=>{ const r=R.rel(g,y); return r==='JOINT_CONTROL' || r==='SIG_INFLUENCE'; });
+    const yIsInvestor  = [...R.groupOf(y)].some(g=>{ const r=R.rel(g,reId); return r==='JOINT_CONTROL' || r==='SIG_INFLUENCE'; });
+    if(reIsInvestor || yIsInvestor) add(y,'9(b)(ii)','Associate or joint venture of the reporting entity or a group member');
   });
 
-  edges.forEach(e=>{
-    if(e.type==='JOINT_CONTROL' && e.to===reId){
-      const P = e.from;
-      edges.forEach(e2=>{
-        if(e2.from===P && e2.type==='JOINT_CONTROL' && e2.to!==reId) add(e2.to,'9(b)(iii)','Joint venture of the same third party as the reporting entity');
-      });
-    }
+  // ---- 9(b)(iii) both are joint ventures of the same third party ----
+  gNodes.forEach(t=>{
+    if(t.id===reId || R.rel(t.id, reId)!=='JOINT_CONTROL') return;
+    entities.forEach(y=>{
+      if(y===reId || y===t.id) return;
+      if(R.rel(t.id, y)==='JOINT_CONTROL') add(y,'9(b)(iii)','Joint venture of the same third party as the reporting entity');
+    });
   });
 
-  edges.forEach(e=>{
-    if(e.to===reId && (e.type==='JOINT_CONTROL'||e.type==='SIG_INFLUENCE')){
-      const P = e.from;
-      const opp = e.type==='JOINT_CONTROL' ? 'SIG_INFLUENCE' : 'JOINT_CONTROL';
-      edges.forEach(e2=>{
-        if(e2.from===P && e2.type===opp && e2.to!==reId) add(e2.to,'9(b)(iv)','One is a joint venture, the other an associate, of the same third entity');
-      });
-    }
+  // ---- 9(b)(iv) one is a JV and the other an associate of the same third ENTITY (not a person) ----
+  entities.forEach(t=>{
+    if(t===reId) return;
+    const rt = R.rel(t, reId);
+    if(rt!=='JOINT_CONTROL' && rt!=='SIG_INFLUENCE') return;
+    const opp = rt==='JOINT_CONTROL' ? 'SIG_INFLUENCE' : 'JOINT_CONTROL';
+    entities.forEach(y=>{
+      if(y===reId || y===t) return;
+      if(R.rel(t, y)===opp) add(y,'9(b)(iv)','One is a joint venture, the other an associate, of the same third entity');
+    });
   });
 
-  edges.forEach(e=>{
-    if(e.type==='PEB' && e.from===reId) add(e.to,'9(b)(v)','Post-employment benefit plan sponsored by the reporting entity');
-    if(e.type==='PEB' && e.to===reId) add(e.from,'9(b)(v)',"Sponsoring employer of the reporting entity's benefit plan");
-  });
-
-  // 9(b)(vi) — entities controlled/jointly controlled by ANY person related under 9(a), including
-  // persons who only reach RE indirectly through the ownership chain (a1, expanded above).
-  edges.forEach(e=>{
-    if((e.type==='CONTROL'||e.type==='JOINT_CONTROL') && allA.has(e.from) && nodeById(e.to) && nodeById(e.to).kind==='entity' && e.to!==reId){
-      add(e.to,'9(b)(vi)','Controlled or jointly controlled by a person related to the reporting entity under 9(a)');
-    }
-  });
-
-  // 9(b)(vii) — restricted to persons identified under 9(a)(i) specifically (control/joint control).
-  a1.forEach(p=>{
-    edges.forEach(e=>{
-      if(e.from===p && e.type==='SIG_INFLUENCE' && nodeById(e.to) && nodeById(e.to).kind==='entity' && e.to!==reId){
-        add(e.to,'9(b)(vii)','Significant influence held over it by a person who controls the reporting entity');
-      }
-      if(e.from===p && nodeById(e.to) && nodeById(e.to).kind==='entity' && e.to!==reId){
-        if(e.type==='KMP'){
-          add(e.to,'9(b)(vii)','KMP role held by a person who controls the reporting entity');
-        }
-      }
-      // KMP of that entity's own parent, by the same controlling person
-      if(e.type==='CONTROL' || e.type==='JOINT_CONTROL'){
-        // no-op placeholder — direct case already covered above; deeper nesting flagged via disclaimer
+  // ---- 9(b)(vi) controlled or jointly controlled (directly or indirectly) by a person identified in (a) ----
+  allA.forEach(p=>{
+    const m = R.relFrom(p);
+    Object.keys(m).forEach(y=>{
+      if(y!==reId && (m[y]==='CONTROL' || m[y]==='JOINT_CONTROL')){
+        add(y,'9(b)(vi)','Controlled or jointly controlled, directly or through the ownership chain, by a person related to the reporting entity under 9(a)');
       }
     });
   });
 
+  // ---- 9(b)(vii) a person identified in (a)(i) has significant influence over the entity, or is KMP
+  // of the entity or of a parent of the entity ----
+  allA1.forEach(p=>{
+    const m = R.relFrom(p);
+    Object.keys(m).forEach(y=>{
+      if(y!==reId && m[y]==='SIG_INFLUENCE') add(y,'9(b)(vii)','Significant influence held over it by a person who controls the reporting entity');
+    });
+    edges.forEach(e=>{
+      if(e.from!==p || e.type!=='KMP' || !isEntity(e.to)) return;
+      add(e.to,'9(b)(vii)','KMP role held by a person who controls the reporting entity');
+      R.subsidiariesOf(e.to).forEach(s=>add(s,'9(b)(vii)','KMP of its parent held by a person who controls the reporting entity'));
+    });
+  });
+
+  // ---- 9(b)(viii) the entity, or any member of its group, provides KMP services to RE or its parent ----
   edges.forEach(e=>{
-    if(e.type==='KMP_SERVICES' && (e.to===reId || parents.has(e.to))){
+    if(e.type==='KMP_SERVICES' && isEntity(e.from) && (e.to===reId || parents.has(e.to))){
       add(e.from,'9(b)(viii)','Provides key management personnel services to the reporting entity or its parent');
-      const providerGroup = computeGroup(e.from, edges);
-      providerGroup.forEach(g=>{ if(g!==e.from) add(g,'9(b)(viii)','Member of the group of the KMP-services provider'); });
+      R.groupOf(e.from).forEach(g=>{ if(g!==e.from) add(g,'9(b)(viii)','Member of the group of the KMP-services provider'); });
     }
   });
+
+  // ---- 9(b)(v) post-employment benefit plan of RE or of an entity related to RE (run last, so every
+  // related employer found above is known); if RE is itself a plan, its sponsoring employers ----
+  let changed = true;
+  while(changed){
+    changed = false;
+    edges.forEach(e=>{
+      if(e.type!=='PEB') return;
+      const before = resultsMap[e.to] ? resultsMap[e.to].length : 0;
+      if(e.from===reId) add(e.to,'9(b)(v)','Post-employment benefit plan sponsored by the reporting entity');
+      else if(isEntity(e.from) && resultsMap[e.from]) add(e.to,'9(b)(v)','Post-employment benefit plan for employees of an entity related to the reporting entity');
+      if(e.to===reId) add(e.from,'9(b)(v)',"Sponsoring employer of the reporting entity's benefit plan");
+      if((resultsMap[e.to] ? resultsMap[e.to].length : 0) !== before) changed = true;
+    });
+  }
 
   return resultsMap;
 }
