@@ -354,7 +354,7 @@
           <div class="form-row">
             <button class="btn" id="addEdgeBtn" style="width:100%">Add Relationship</button>
           </div>
-          <p class="field-hint">Relatedness is decided by the relationship type on each link, not the % alone. Use <b>Shareholder</b> for a plain equity stake — the test then applies these working assumptions: <b>50/50</b> between two holders → joint control · <b>&gt;50%</b> → control · <b>20–50%</b> → significant influence · <b>&lt;20%</b> → informational only, no automatic relation. If you already know the actual basis (e.g. a shareholders' agreement), pick Controls / Jointly Controls / Has Significant Influence directly instead.</p>
+          <p class="field-hint">Relatedness is decided by the relationship type on each link, not the % alone. Use <b>Shareholder</b> for a plain equity stake — the test then applies these working assumptions: <b>50/50</b> between two holders → joint control · <b>&gt;50%</b> → control · <b>20–50%</b> → significant influence · <b>&lt;20%</b> → informational only, no automatic relation. Stakes are combined before testing — a holder's own % plus % held by entities it controls, and for a person, % held by close family. If you already know the actual basis (e.g. a shareholders' agreement), pick Controls / Jointly Controls / Has Significant Influence directly instead.</p>
           <table class="mini-table" id="edgeTable"><thead><tr><th>Relationship</th><th></th></tr></thead><tbody></tbody></table>
         </div>
 
@@ -764,6 +764,7 @@ const EDGE_TYPES = [
 function edgeMeta(type){ return EDGE_TYPES.find(t=>t.v===type); }
 function nodeById(id){ return gNodes.find(x=>x.id===id); }
 function nodeName(id){ const n = nodeById(id); return n ? n.name : '?'; }
+function esc(s){ return String(s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
 function renderNodeTable(){
   const tbody = document.querySelector('#nodeTable tbody');
@@ -773,7 +774,7 @@ function renderNodeTable(){
     const tr = document.createElement('tr');
     const upDisabled = i===0 ? 'disabled' : '';
     const downDisabled = i===gNodes.length-1 ? 'disabled' : '';
-    tr.innerHTML = `<td>${n.name}</td><td>${n.kind==='entity'?'Entity':'Person'}</td><td class="row-actions">
+    tr.innerHTML = `<td>${esc(n.name)}</td><td>${n.kind==='entity'?'Entity':'Person'}</td><td class="row-actions">
       <button class="move-btn" data-id="${n.id}" data-dir="up" ${upDisabled} title="Move up / left in its layer">▲</button>
       <button class="move-btn" data-id="${n.id}" data-dir="down" ${downDisabled} title="Move down / right in its layer">▼</button>
       <button class="del-btn" data-id="${n.id}">✕</button>
@@ -801,12 +802,12 @@ function renderSelects(){
   ['edgeFrom','edgeTo'].forEach(selId=>{
     const sel = document.getElementById(selId);
     const cur = sel.value;
-    sel.innerHTML = gNodes.map(n=>`<option value="${n.id}">${n.name} (${n.kind==='entity'?'Entity':'Person'})</option>`).join('');
+    sel.innerHTML = gNodes.map(n=>`<option value="${n.id}">${esc(n.name)} (${n.kind==='entity'?'Entity':'Person'})</option>`).join('');
     if(cur) sel.value = cur;
   });
   const reSel = document.getElementById('reSelect');
   const curRE = reSel.value;
-  reSel.innerHTML = '<option value="">Select entity…</option>' + gNodes.filter(n=>n.kind==='entity').map(n=>`<option value="${n.id}">${n.name}</option>`).join('');
+  reSel.innerHTML = '<option value="">Select entity…</option>' + gNodes.filter(n=>n.kind==='entity').map(n=>`<option value="${n.id}">${esc(n.name)}</option>`).join('');
   if(curRE) reSel.value = curRE;
 }
 
@@ -818,7 +819,7 @@ function renderEdgeTable(){
     const meta = edgeMeta(e.type);
     const pctTxt = e.pct ? ` · ${e.pct}%` : '';
     const tr = document.createElement('tr');
-    tr.innerHTML = `<td><span style="color:${meta.color}; font-weight:600;">${nodeName(e.from)}</span> ${meta.label.toLowerCase()} <span style="font-weight:600;">${nodeName(e.to)}</span>${pctTxt}</td><td><button class="del-btn" data-id="${e.id}">✕</button></td>`;
+    tr.innerHTML = `<td><span style="color:${meta.color}; font-weight:600;">${esc(nodeName(e.from))}</span> ${meta.label.toLowerCase()} <span style="font-weight:600;">${esc(nodeName(e.to))}</span>${pctTxt}</td><td><button class="del-btn" data-id="${e.id}">✕</button></td>`;
     tbody.appendChild(tr);
   });
   tbody.querySelectorAll('.del-btn').forEach(b=>b.addEventListener('click', ()=>{
@@ -848,13 +849,57 @@ document.getElementById('addNodeBtn').addEventListener('click', ()=>{
 });
 document.getElementById('nodeNameInput').addEventListener('keydown', e=>{ if(e.key==='Enter') document.getElementById('addNodeBtn').click(); });
 
+// Checks a new relationship against how IAS 24 / IFRS 10 / IAS 28 define each link.
+function validateEdge(from, to, type, pct){
+  const f = nodeById(from), t = nodeById(to);
+  if(!f || !t) return 'Select both parties.';
+  const ownership = ['SHAREHOLDER','CONTROL','JOINT_CONTROL','SIG_INFLUENCE'];
+  if(pct!==null && (isNaN(pct) || pct<=0 || pct>100)) return 'Percentage must be more than 0 and not more than 100.';
+  if(ownership.includes(type) && t.kind!=='entity') return 'Only an entity can be owned, controlled or significantly influenced — ' + t.name + ' is a person.';
+  if(type==='KMP' && f.kind!=='person') return 'Key management personnel are individuals. If an entity supplies the KMP, use "Provides KMP Services to".';
+  if(type==='KMP' && t.kind!=='entity') return 'A person can only be key management personnel of an entity.';
+  if(type==='CLOSE_FAMILY' && (f.kind!=='person' || t.kind!=='person')) return 'Close family links are between two persons.';
+  if((type==='PEB' || type==='KMP_SERVICES') && (f.kind!=='entity' || t.kind!=='entity')) return 'This relationship is between two entities.';
+  const dup = gEdges.some(e=>e.type===type && ((e.from===from && e.to===to) || (type==='CLOSE_FAMILY' && e.from===to && e.to===from)));
+  if(dup) return 'This relationship has already been added.';
+  if(ownership.includes(type) && gEdges.some(e=>ownership.includes(e.type) && e.from===from && e.to===to))
+    return nodeName(from) + ' already has an ownership / control link to ' + nodeName(to) + '. Delete it first if you want to change it.';
+  if(ownership.includes(type) && pct!==null){
+    const total = gEdges.filter(e=>ownership.includes(e.type) && e.to===to && e.pct!=null).reduce((s,e)=>s+e.pct,0) + pct;
+    if(total > 100.0001) return 'Total % held in ' + t.name + ' would be ' + Math.round(total*100)/100 + '%, which is more than 100%.';
+  }
+  if(type==='CONTROL' || (type==='SHAREHOLDER' && pct!==null && pct>50)){
+    // Another party that already controls the target (typed or derived from %) must be linked to this one
+    // — its parent/subsidiary, or close family — otherwise two parties would each control it.
+    const eff = getEffectiveEdges();
+    const eng = buildRelEngine(eff);
+    const fam = id=>gEdges.some(e=>e.type==='CLOSE_FAMILY' && ((e.from===id && e.to===from) || (e.to===id && e.from===from)));
+    const other = eff.find(e=>e.type==='CONTROL' && e.to===to && e.from!==from &&
+      eng.rel(e.from, from)!=='CONTROL' && eng.rel(from, e.from)!=='CONTROL' && !fam(e.from));
+    if(other) return t.name + ' is already controlled by ' + nodeName(other.from) + '. Two unconnected parties cannot both control it — use "Jointly Controls" if control is shared.';
+  }
+  return null;
+}
+
 document.getElementById('addEdgeBtn').addEventListener('click', ()=>{
   const from = document.getElementById('edgeFrom').value;
   const to = document.getElementById('edgeTo').value;
   const type = document.getElementById('edgeType').value;
   const pct = document.getElementById('edgePct').value;
   if(!from || !to || from===to) return;
-  gEdges.push({id:'e'+(gEdgeSeq++), from, to, type, pct: pct ? Number(pct) : null});
+  const err = validateEdge(from, to, type, pct==='' ? null : Number(pct));
+  if(err){ alert(err); return; }
+  const newEdge = {id:'e'+(gEdgeSeq++), from, to, type, pct: pct!=='' ? Number(pct) : null};
+  gEdges.push(newEdge);
+  // A control loop (A controls B and B controls A, at any depth) is not possible under IFRS 10.
+  if(['CONTROL','SHAREHOLDER'].includes(type)){
+    const eng = buildRelEngine(getEffectiveEdges());
+    if(eng.rel(from,to)==='CONTROL' && eng.rel(to,from)==='CONTROL'){
+      gEdges.pop();
+      alert(nodeName(to) + ' already controls ' + nodeName(from) + ' (directly or through the chain), so ' + nodeName(from) + ' cannot also control ' + nodeName(to) + '.');
+      return;
+    }
+  }
   document.getElementById('edgePct').value='';
   refreshAll();
 });
@@ -1010,7 +1055,11 @@ function buildGroupChartSVG(svg, opts){
   // properly reserved room rather than a fixed single-line assumption.
   const nodeLines = {}, nodeH = {};
   gNodes.forEach(n=>{
-    const lines = wrapLabel(n.name, MAX_CHARS).slice(0,3);
+    const all = wrapLabel(n.name, MAX_CHARS);
+    const lines = all.slice(0,3);
+    if(all.length>3){ // name longer than 3 lines — show that it continues rather than silently cutting it
+      lines[2] = lines[2].replace(/-$/,'').slice(0, MAX_CHARS-1) + '…';
+    }
     nodeLines[n.id] = lines;
     nodeH[n.id] = NODE_H_BASE + (lines.length-1)*12;
   });
@@ -1167,9 +1216,20 @@ function buildGroupChartSVG(svg, opts){
   function placeLabel(mx, my, text, color, fontSize, weight){
     const estW = text.length * (fontSize*0.62) + 10;
     const estH = fontSize*1.5;
-    const ny = findClearSpotUpward(placedRects, mx, my, estW, estH, BASE_GAP*0.55);
-    placedRects.push({x:mx-estW/2, y:ny-fontSize*0.95, w:estW, h:estH});
-    labelWithBackdrop(svg, mx, ny, text, color, fontSize, weight);
+    const pad = 3;
+    const hits = (x,y)=>placedRects.some(r=>!(x+estW/2+pad <= r.x || x-estW/2-pad >= r.x+r.w || y-fontSize*0.95+estH+pad <= r.y || y-fontSize*0.95-pad >= r.y+r.h));
+    let px = mx, ny = findClearSpotUpward(placedRects, mx, my, estW, estH, BASE_GAP*0.55);
+    if(hits(px, ny)){
+      // No room straight above the box (tight layouts, e.g. the compact PDF chart) — slide sideways instead
+      // of printing the % on top of another label.
+      const step = estW*0.55 + 4;
+      const cands = [];
+      for(let k=1; k<=4; k++){ cands.push([mx+k*step, my], [mx-k*step, my]); }
+      const free = cands.find(([x,y])=>!hits(x,y));
+      if(free){ px = free[0]; ny = free[1]; }
+    }
+    placedRects.push({x:px-estW/2, y:ny-fontSize*0.95, w:estW, h:estH});
+    labelWithBackdrop(svg, px, ny, text, color, fontSize, weight);
   }
   const pctByTarget = {};
   ownershipEdges.filter(e=>e.pct).forEach(e=>{ (pctByTarget[e.to]=pctByTarget[e.to]||[]).push(e); });
@@ -1212,19 +1272,84 @@ function getEffectiveEdges(){
   // Turns 'Shareholder' links (with a %) into working-assumption CONTROL / JOINT_CONTROL /
   // SIG_INFLUENCE edges for analysis purposes only. The relationship table and chart still
   // show the original 'Shareholder' label — this derivation never overwrites user input.
-  const byTarget = {};
-  gEdges.forEach(e=>{ if(e.type==='SHAREHOLDER') (byTarget[e.to]=byTarget[e.to]||[]).push(e); });
+  // Holdings are combined before the thresholds are applied:
+  //   · a holder's own stake + stakes held by every entity it controls (any layer, IFRS 10 voting power)
+  //   · for a person, also the stakes of their close family members (IAS 24.9 "person or close member
+  //     of that person's family", read with para 10 substance over form)
+  // Thresholds: >50% → control · exactly 50% facing another independent 50% → joint control ·
+  // 20–50% → significant influence · <20% or no % → no automatic relationship.
+  const EPS = 0.0001;
+  const base = gEdges.filter(e=>e.type!=='SHAREHOLDER');
+  const hold = {}; // target -> { directHolder: pct }
+  gEdges.forEach(e=>{
+    if(e.type!=='SHAREHOLDER' || e.pct==null) return;
+    hold[e.to] = hold[e.to] || {};
+    hold[e.to][e.from] = (hold[e.to][e.from]||0) + e.pct;
+  });
+  if(Object.keys(hold).length===0) return base;
 
-  const derived = gEdges.filter(e=>e.type!=='SHAREHOLDER').slice();
-  Object.keys(byTarget).forEach(targetId=>{
-    const holders = byTarget[targetId];
-    const fiftyFifty = holders.length===2 && holders.every(h=>h.pct===50);
-    holders.forEach(h=>{
-      if(h.pct==null) return; // no % given — informational only, no assumption made
-      if(fiftyFifty){ derived.push({id:h.id+'_d', from:h.from, to:h.to, type:'JOINT_CONTROL', pct:h.pct, assumed:true}); }
-      else if(h.pct>50){ derived.push({id:h.id+'_d', from:h.from, to:h.to, type:'CONTROL', pct:h.pct, assumed:true}); }
-      else if(h.pct>=20){ derived.push({id:h.id+'_d', from:h.from, to:h.to, type:'SIG_INFLUENCE', pct:h.pct, assumed:true}); }
-      // below 20% -> no automatic relationship assumed
+  const isP = id=>{ const n=nodeById(id); return !!n && n.kind==='person'; };
+  const famOf = {}; gNodes.forEach(n=>famOf[n.id]=new Set());
+  gEdges.forEach(e=>{
+    if(e.type==='CLOSE_FAMILY' && isP(e.from) && isP(e.to)){ famOf[e.from].add(e.to); famOf[e.to].add(e.from); }
+  });
+
+  // target -> candidate -> { pct (combined), own (candidate's own + its subsidiaries' share), holders:Set }
+  function combined(edges){
+    const eng = buildRelEngine(edges);
+    const subs = {}; gNodes.forEach(n=>{ subs[n.id] = eng.subsidiariesOf(n.id); });
+    const out = {};
+    Object.keys(hold).forEach(t=>{
+      const h = hold[t]; out[t] = {};
+      gNodes.forEach(n=>{
+        if(n.id===t) return;
+        const holders = new Set();
+        function take(u){
+          let s = 0;
+          if(h[u] && !holders.has(u)){ s += h[u]; holders.add(u); }
+          (subs[u]||new Set()).forEach(x=>{ if(x!==t && h[x] && !holders.has(x)){ s += h[x]; holders.add(x); } });
+          return s;
+        }
+        const own = take(n.id);
+        let pct = own;
+        if(n.kind==='person') famOf[n.id].forEach(f=>{ pct += take(f); });
+        if(own>EPS) out[t][n.id] = {pct, own, holders};
+      });
+    });
+    return out;
+  }
+
+  // 1) control, to a fixed point — newly found control can unlock further combined control a layer up
+  const ctrl = new Map();
+  for(let iter=0; iter<50; iter++){
+    const c = combined(base.concat([...ctrl.values()]));
+    let added = false;
+    Object.keys(c).forEach(t=>Object.keys(c[t]).forEach(x=>{
+      if(c[t][x].pct > 50+EPS && !ctrl.has(x+'|'+t)){
+        ctrl.set(x+'|'+t, {id:'d_c_'+x+'_'+t, from:x, to:t, type:'CONTROL', pct:Math.round(c[t][x].pct*100)/100, assumed:true});
+        added = true;
+      }
+    }));
+    if(!added) break;
+  }
+
+  // 2) joint control (50/50) and significant influence, using the final control picture
+  const derived = base.concat([...ctrl.values()]);
+  const c = combined(derived);
+  Object.keys(c).forEach(t=>{
+    const cands = c[t];
+    const ids = Object.keys(cands);
+    const someoneControls = ids.some(x=>cands[x].pct > 50+EPS);
+    const at50 = ids.filter(x=>Math.abs(cands[x].pct-50) < EPS);
+    let jc = new Set();
+    if(!someoneControls && at50.length>=2){
+      const disjoint = at50.some(a=>at50.some(b=>a!==b && [...cands[a].holders].every(hh=>!cands[b].holders.has(hh))));
+      if(disjoint) jc = new Set(at50);
+    }
+    ids.forEach(x=>{
+      if(ctrl.has(x+'|'+t)) return;
+      if(jc.has(x)) derived.push({id:'d_j_'+x+'_'+t, from:x, to:t, type:'JOINT_CONTROL', pct:cands[x].pct, assumed:true});
+      else if(cands[x].pct >= 20-EPS) derived.push({id:'d_s_'+x+'_'+t, from:x, to:t, type:'SIG_INFLUENCE', pct:cands[x].pct, assumed:true});
     });
   });
   return derived;
@@ -1299,7 +1424,7 @@ function analyze(reId){
   function add(nodeId, tag, reason){
     if(!nodeId || nodeId===reId) return;
     resultsMap[nodeId] = resultsMap[nodeId] || [];
-    if(!resultsMap[nodeId].some(r=>r.tag===tag)) resultsMap[nodeId].push({tag, reason});
+    if(!resultsMap[nodeId].some(r=>r.tag===tag && r.reason===reason)) resultsMap[nodeId].push({tag, reason});
   }
   const isPerson = id=>{ const n=nodeById(id); return !!n && n.kind==='person'; };
   const isEntity = id=>{ const n=nodeById(id); return !!n && n.kind==='entity'; };
@@ -1355,7 +1480,7 @@ function analyze(reId){
   gNodes.forEach(t=>{
     if(t.id===reId || R.rel(t.id, reId)!=='JOINT_CONTROL') return;
     entities.forEach(y=>{
-      if(y===reId || y===t.id) return;
+      if(y===reId || y===t.id || group.has(y)) return;   // a JV's own parent/subsidiary is same-group, not a sister JV
       if(R.rel(t.id, y)==='JOINT_CONTROL') add(y,'9(b)(iii)','Joint venture of the same third party as the reporting entity');
     });
   });
@@ -1367,7 +1492,7 @@ function analyze(reId){
     if(rt!=='JOINT_CONTROL' && rt!=='SIG_INFLUENCE') return;
     const opp = rt==='JOINT_CONTROL' ? 'SIG_INFLUENCE' : 'JOINT_CONTROL';
     entities.forEach(y=>{
-      if(y===reId || y===t) return;
+      if(y===reId || y===t || group.has(y)) return;
       if(R.rel(t, y)===opp) add(y,'9(b)(iv)','One is a joint venture, the other an associate, of the same third entity');
     });
   });
@@ -1387,12 +1512,12 @@ function analyze(reId){
   allA1.forEach(p=>{
     const m = R.relFrom(p);
     Object.keys(m).forEach(y=>{
-      if(y!==reId && m[y]==='SIG_INFLUENCE') add(y,'9(b)(vii)','Significant influence held over it by a person who controls the reporting entity');
+      if(y!==reId && m[y]==='SIG_INFLUENCE') add(y,'9(b)(vii)','Significant influence held over it by a person (or close family of a person) who controls the reporting entity');
     });
     edges.forEach(e=>{
       if(e.from!==p || e.type!=='KMP' || !isEntity(e.to)) return;
-      add(e.to,'9(b)(vii)','KMP role held by a person who controls the reporting entity');
-      R.subsidiariesOf(e.to).forEach(s=>add(s,'9(b)(vii)','KMP of its parent held by a person who controls the reporting entity'));
+      add(e.to,'9(b)(vii)','KMP role held by a person (or close family of a person) who controls the reporting entity');
+      R.subsidiariesOf(e.to).forEach(s=>add(s,'9(b)(vii)','KMP of its parent held by a person (or close family of a person) who controls the reporting entity'));
     });
   });
 
@@ -1422,6 +1547,9 @@ function analyze(reId){
   return resultsMap;
 }
 
+const PARA_ORDER = ['9(a)(i)','9(a)(ii)','9(a)(iii)','9(a)','9(b)(i)','9(b)(ii)','9(b)(iii)','9(b)(iv)','9(b)(v)','9(b)(vi)','9(b)(vii)','9(b)(viii)'];
+function byPara(a,b){ return PARA_ORDER.indexOf(a.tag) - PARA_ORDER.indexOf(b.tag); }
+
 function paraColor(tag){
   if(tag.indexOf('9(a)')===0) return '#6B4E9E';
   const map = {'9(b)(i)':'#23272E','9(b)(ii)':'#C97B3D','9(b)(iii)':'#A6403A','9(b)(iv)':'#3F6B4A','9(b)(v)':'#7C9A5C','9(b)(vi)':'#C9A227','9(b)(vii)':'#3E8FA6','9(b)(viii)':'#8C5C7D'};
@@ -1442,7 +1570,7 @@ document.getElementById('analyzeBtn').addEventListener('click', ()=>{
   lastAnalysis = {reId, reName, resultsMap};
   const ids = Object.keys(resultsMap);
   if(ids.length===0){
-    panel.innerHTML = `<div class="results-head">Related Party Test Results — ${reName}</div><div class="results-empty">No related parties found in this structure for ${reName}.</div>`;
+    panel.innerHTML = `<div class="results-head">Related Party Test Results — ${esc(reName)}</div><div class="results-empty">No related parties found in this structure for ${esc(reName)}.</div>`;
     return;
   }
   // Group by (IAS 24 paragraph + basis) so parties that share the same reason appear
@@ -1457,15 +1585,15 @@ document.getElementById('analyzeBtn').addEventListener('click', ()=>{
     });
   });
   let rows = '';
-  Object.values(grouped).forEach(g=>{
-    const namesHtml = g.parties.map(p=>`<div>${p.name} <span style="color:var(--ink-soft);font-weight:400;">(${p.kind==='entity'?'Entity':'Person'})</span></div>`).join('');
+  Object.values(grouped).sort(byPara).forEach(g=>{
+    const namesHtml = g.parties.map(p=>`<div>${esc(p.name)} <span style="color:var(--ink-soft);font-weight:400;">(${p.kind==='entity'?'Entity':'Person'})</span></div>`).join('');
     rows += `<div class="result-row">
       <div class="rp-tag" style="color:${paraColor(g.tag)}">${g.tag}</div>
       <div class="rp-name">${namesHtml}</div>
       <div class="rp-reason">${g.reason}</div>
     </div>`;
   });
-  panel.innerHTML = `<div class="results-head">Related Party Test Results — ${reName}</div>${rows}`;
+  panel.innerHTML = `<div class="results-head">Related Party Test Results — ${esc(reName)}</div>${rows}`;
   });
 });
 
@@ -1588,7 +1716,7 @@ document.getElementById('downloadPdfBtn').addEventListener('click', async ()=>{
       groupedForPdf[key].names.push(node.name + ' (' + (node.kind==='entity'?'Entity':'Person') + ')');
     });
   });
-  const body = Object.values(groupedForPdf).map(g=>[g.tag, g.names.join('\n'), g.reason]);
+  const body = Object.values(groupedForPdf).sort(byPara).map(g=>[g.tag, g.names.join('\n'), g.reason]);
   if(body.length===0) body.push(['—','No related parties identified','—']);
 
   doc.autoTable({
