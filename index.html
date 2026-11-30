@@ -250,6 +250,13 @@
     font-family:'IBM Plex Mono',monospace; font-size:11px; letter-spacing:.03em;
     border-top:1px solid var(--rule); margin-top:40px;
   }
+  .credit-bar{
+    max-width:1180px; margin:22px auto 0; display:flex; justify-content:space-between;
+    align-items:center; gap:12px; flex-wrap:wrap; text-align:left;
+  }
+  .credit-bar a{ color:var(--gold-deep); text-decoration:none; font-weight:600; border-bottom:1px dotted var(--gold); }
+  .credit-bar a:hover{ color:var(--ink); border-bottom-color:var(--ink); }
+  @media (max-width:640px){ .credit-bar{ flex-direction:column; align-items:flex-start; } }
 
   @media (max-width:640px){
     .detail-row{ grid-template-columns:1fr; gap:4px; }
@@ -410,7 +417,12 @@
   </div>
 </div>
 
-<footer>Paraphrased from IAS 24 (2026), IASB · verify against the current standard and any local FRS adoption before relying on a conclusion.</footer>
+<footer>Paraphrased from IAS 24 (2026), IASB · verify against the current standard and any local FRS adoption before relying on a conclusion.
+  <div class="credit-bar">
+    <span>Created by <a href="https://www.linkedin.com/in/rohitca" target="_blank" rel="noopener">CA Ro Bo</a></span>
+    <span>Explore more at: <a href="https://nkr.ae/automations" target="_blank" rel="noopener">https://nkr.ae</a></span>
+  </div>
+</footer>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js"></script>
