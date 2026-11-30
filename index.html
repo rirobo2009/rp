@@ -904,6 +904,8 @@ document.getElementById('addEdgeBtn').addEventListener('click', ()=>{
   refreshAll();
 });
 
+document.getElementById('reSelect').addEventListener('change', renderGroupChart);
+
 document.getElementById('resetBuilderBtn').addEventListener('click', ()=>{
   if(!confirm('Clear the entire group structure?')) return;
   gNodes=[]; gEdges=[]; refreshAll();
@@ -1011,6 +1013,154 @@ function ensureArrowMarker(defs, color){
   return markerId;
 }
 
+// Legend ("Key") — only the items actually used in the structure are listed.
+function legendItems(reId){
+  const items = [];
+  const kinds = new Set(gNodes.map(n=>n.kind));
+  if(kinds.has('person')) items.push({kind:'person', label:'Person'});
+  if(kinds.has('entity')) items.push({kind:'entity', label:'Entity'});
+  if(reId && nodeById(reId)) items.push({kind:'re', label:'Reporting entity'});
+  const used = new Set(gEdges.map(e=>e.type));
+  EDGE_TYPES.forEach(t=>{ if(used.has(t.v)) items.push({kind:'edge', type:t.v, label:t.label, color:t.color, dashed:!['CONTROL','JOINT_CONTROL','SIG_INFLUENCE','SHAREHOLDER'].includes(t.v)}); });
+  return items;
+}
+
+// Draws the legend into `svg` starting at (x0,y0), wrapping within maxW. Returns its height.
+function drawLegend(svg, defs, x0, y0, maxW, fontSize, reId){
+  const items = legendItems(reId);
+  if(!items.length) return 0;
+  const rowH = fontSize*2.1;
+  const keyLbl = el('text',{x:x0, y:y0+rowH*0.62, 'font-family':'IBM Plex Mono, monospace', 'font-size':fontSize, 'font-weight':600, fill:'#8E6A1E', 'letter-spacing':'.08em'});
+  keyLbl.textContent = 'KEY';
+  svg.appendChild(keyLbl);
+  const startX = x0 + fontSize*3.6;
+  let x = startX, y = y0;
+  items.forEach(it=>{
+    const sw = fontSize*2.8;
+    const w = sw + 6 + it.label.length*fontSize*0.6 + fontSize*2;
+    if(x + w > x0 + maxW && x > startX){ x = startX; y += rowH; }
+    const cy = y + rowH*0.45;
+    if(it.kind==='person'){
+      svg.appendChild(el('rect',{x, y:cy-fontSize*0.7, width:sw, height:fontSize*1.4, rx:fontSize*0.7, fill:'#fff', stroke:'#6B4E9E', 'stroke-width':1.2}));
+    } else if(it.kind==='entity'){
+      svg.appendChild(el('rect',{x, y:cy-fontSize*0.7, width:sw, height:fontSize*1.4, rx:2, fill:'#1B2A45', stroke:'#B8892C', 'stroke-width':1.2}));
+    } else if(it.kind==='re'){
+      svg.appendChild(el('rect',{x:x-2, y:cy-fontSize*0.7-2, width:sw+4, height:fontSize*1.4+4, rx:3, fill:'none', stroke:'#B8892C', 'stroke-width':1.2}));
+      svg.appendChild(el('rect',{x, y:cy-fontSize*0.7, width:sw, height:fontSize*1.4, rx:2, fill:'#B8892C', stroke:'#8E6A1E', 'stroke-width':1.5}));
+    } else {
+      const mk = ensureArrowMarker(defs, it.color);
+      const attrs = {x1:x, y1:cy, x2:x+sw, y2:cy, stroke:it.color, 'stroke-width':it.dashed?1.5:2, 'marker-end':`url(#${mk})`};
+      if(it.dashed) attrs['stroke-dasharray'] = '4 3';
+      svg.appendChild(el('line', attrs));
+    }
+    const t = el('text',{x:x+sw+6, y:cy+fontSize*0.35, 'font-family':'IBM Plex Sans, sans-serif', 'font-size':fontSize, fill:'#4A5670'});
+    t.textContent = it.label;
+    svg.appendChild(t);
+    x += w;
+  });
+  return (y - y0) + rowH;
+}
+
+// Stand-alone legend picture (used on every chart page of the PDF).
+function buildLegendSVG(widthPx, fontSize, reId){
+  const svg = document.createElementNS(svgNS, 'svg');
+  const defs = el('defs',{}); svg.appendChild(defs);
+  const h = drawLegend(svg, defs, 2, 2, widthPx-4, fontSize, reId) + 4;
+  svg.setAttribute('viewBox', `0 0 ${widthPx} ${h}`);
+  svg.setAttribute('width', widthPx); svg.setAttribute('height', h);
+  return {svg, h};
+}
+
+// ---- small geometry helpers for routing arrows around boxes ----
+// A route is a smooth curve through points [a, …waypoints…, b], stored as cubic segments.
+function splineRoute(pts){
+  const segs = [];
+  for(let i=0;i<pts.length-1;i++){
+    const p0 = pts[i-1]||pts[i], p1 = pts[i], p2 = pts[i+1], p3 = pts[i+2]||pts[i+1];
+    segs.push({p1, c1:{x:p1.x+(p2.x-p0.x)/6, y:p1.y+(p2.y-p0.y)/6}, c2:{x:p2.x-(p3.x-p1.x)/6, y:p2.y-(p3.y-p1.y)/6}, p2});
+  }
+  return {a:pts[0], b:pts[pts.length-1], segs, waypoints:pts.length-2};
+}
+function quadRoute(a, c, b){ // one gentle bend, as a single cubic segment
+  return {a, b, segs:[{p1:a, c1:{x:a.x+2/3*(c.x-a.x), y:a.y+2/3*(c.y-a.y)}, c2:{x:b.x+2/3*(c.x-b.x), y:b.y+2/3*(c.y-b.y)}, p2:b}], bend:c};
+}
+function routePoint(r, t){
+  const n = r.segs.length, k = Math.min(n-1, Math.floor(t*n)), u = t*n-k, s = r.segs[k], v = 1-u;
+  return {x:v*v*v*s.p1.x+3*v*v*u*s.c1.x+3*v*u*u*s.c2.x+u*u*u*s.p2.x, y:v*v*v*s.p1.y+3*v*v*u*s.c1.y+3*v*u*u*s.c2.y+u*u*u*s.p2.y};
+}
+function routeHits(r, obstacles, pad, bounds){
+  let hits = 0;
+  const N = 24*r.segs.length+24, pts = [];
+  for(let i=1;i<N;i++) pts.push(routePoint(r, i/N));
+  if(bounds && pts.some(p=>p.x<bounds.x0||p.x>bounds.x1||p.y<bounds.y0||p.y>bounds.y1)) return 999;
+  // crossing a box is far worse than brushing past a label
+  obstacles.forEach(o=>{ if(pts.some(p=>p.x>o.x-pad && p.x<o.x+o.w+pad && p.y>o.y-pad && p.y<o.y+o.h+pad)) hits += (o.weight||1); });
+  return hits;
+}
+// Waypoints: for every row of boxes the arrow has to cross, if its path would hit a box in that
+// row, it passes instead through the nearest clear gap in that row. Rows are re-checked against
+// the adjusted path until none is hit (moving the arrow for one row can push it into another).
+function rowWaypoints(a, b, rows, side){
+  const down = b.y > a.y;
+  const crossed = rows.filter(rw=>down ? (rw.y > a.y+8 && rw.y < b.y-8) : (rw.y < a.y-8 && rw.y > b.y+8));
+  const fixed = new Map(); // row y -> waypoint x
+  const xAt = (y)=>{ // x of the current polyline at height y
+    const pts = [a, ...[...fixed.entries()].map(([yy,xx])=>({x:xx,y:yy})).sort((p,q)=>down?p.y-q.y:q.y-p.y), b];
+    for(let i=0;i<pts.length-1;i++){
+      const p=pts[i], q=pts[i+1];
+      if((y-p.y)*(y-q.y) <= 0 && p.y!==q.y) return p.x + (q.x-p.x)*(y-p.y)/(q.y-p.y);
+    }
+    return b.x;
+  };
+  for(let pass=0; pass<crossed.length+1; pass++){
+    let changed = false;
+    crossed.forEach(rw=>{
+      if(fixed.has(rw.y)) return;
+      const x = xAt(rw.y);
+      if(!rw.boxes.some(bx=>x > bx.x-12 && x < bx.x+bx.w+12)) return;
+      const gaps = [rw.boxes[0].x-24];
+      for(let i=0;i<rw.boxes.length-1;i++){
+        const g0 = rw.boxes[i].x+rw.boxes[i].w, g1 = rw.boxes[i+1].x;
+        if(g1-g0 >= 20) gaps.push((g0+g1)/2);
+      }
+      gaps.push(rw.boxes[rw.boxes.length-1].x+rw.boxes[rw.boxes.length-1].w+24);
+      const pool = side<0 ? gaps.filter(g=>g<=x) : side>0 ? gaps.filter(g=>g>=x) : gaps;
+      const use = pool.length ? pool : gaps;
+      fixed.set(rw.y, use.reduce((best,g)=>Math.abs(g-x)<Math.abs(best-x)?g:best, use[0]));
+      changed = true;
+    });
+    if(!changed) break;
+  }
+  return [a, ...[...fixed.entries()].map(([yy,xx])=>({x:xx,y:yy})).sort((p,q)=>down?p.y-q.y:q.y-p.y), b];
+}
+// Straight if clear; else thread through the row gaps; else the gentlest single bend that clears.
+function routeEdge(a, b, obstacles, bounds, rows){
+  const straight = splineRoute([a, b]);
+  let best = straight, bestHits = routeHits(straight, obstacles, 4, bounds);
+  if(bestHits===0) return straight;
+  for(const side of [0,-1,1]){
+    const pts = rowWaypoints(a, b, rows||[], side);
+    if(pts.length<=2) continue;
+    const r = splineRoute(pts);
+    const h = routeHits(r, obstacles, 4, bounds);
+    if(h===0) return r;
+    if(h<bestHits){ best=r; bestHits=h; }
+  }
+  const mx=(a.x+b.x)/2, my=(a.y+b.y)/2, dx=b.x-a.x, dy=b.y-a.y, len=Math.hypot(dx,dy)||1;
+  const nx=-dy/len, ny=dx/len;
+  for(let k=1;k<=8;k++){
+    for(const sgn of [1,-1]){
+      const r = quadRoute(a, {x:mx+nx*sgn*k*30, y:my+ny*sgn*k*30}, b);
+      const h = routeHits(r, obstacles, 4, bounds);
+      if(h===0) return r;
+      if(h<bestHits){ bestHits=h; best=r; }
+    }
+  }
+  return best;
+}
+function pathD(r){
+  return `M${r.a.x},${r.a.y} ` + r.segs.map(s=>`C${s.c1.x},${s.c1.y} ${s.c2.x},${s.c2.y} ${s.p2.x},${s.p2.y}`).join(' ');
+}
 function buildGroupChartSVG(svg, opts){
   opts = opts || {};
   const NODE_W = opts.NODE_W || 104, NODE_H_BASE = opts.NODE_H_BASE || 32;
@@ -1018,8 +1168,11 @@ function buildGroupChartSVG(svg, opts){
   const nodeGapX = opts.nodeGapX || 150, padTop = opts.padTop || 55;
   const BASE_GAP = opts.BASE_GAP || 63, LABEL_STEP = opts.LABEL_STEP || 22;
   const OTHER_FONT = opts.OTHER_FONT || 9, PCT_FONT = opts.PCT_FONT || 9.5;
-  const PCT_SPREAD = opts.PCT_SPREAD || 52;
+  const LEGEND_FONT = opts.LEGEND_FONT || 9;
   const minW = opts.minW || 760;
+  const reId = opts.reId || null;
+  const showLegend = opts.legend !== false;
+  const MARGIN = 30;
 
   svg.innerHTML='';
   if(gNodes.length===0){
@@ -1028,11 +1181,13 @@ function buildGroupChartSVG(svg, opts){
     const t = el('text', {x:450, y:300, 'text-anchor':'middle', fill:'#8891a3', 'font-family':'Source Serif 4, serif', 'font-style':'italic', 'font-size':16});
     t.textContent = 'Your group chart will appear here as you add people and entities.';
     svg.appendChild(t);
-    return;
+    return null;
   }
   const ownershipTypes = ['CONTROL','JOINT_CONTROL','SIG_INFLUENCE','SHAREHOLDER'];
-  const incoming = {}; gNodes.forEach(n=>incoming[n.id]=[]);
-  gEdges.forEach(e=>{ if(ownershipTypes.includes(e.type) && incoming[e.to]) incoming[e.to].push(e.from); });
+  const incoming = {}, outgoing = {};
+  gNodes.forEach(n=>{ incoming[n.id]=[]; outgoing[n.id]=[]; });
+  // Rows follow ownership; a benefit plan also sits in the row below the employer that sponsors it.
+  gEdges.forEach(e=>{ if((ownershipTypes.includes(e.type) || e.type==='PEB') && incoming[e.to] && outgoing[e.from]){ incoming[e.to].push(e.from); outgoing[e.from].push(e.to); } });
   const depth = {};
   function getDepth(id, seen){
     if(depth[id]!==undefined) return depth[id];
@@ -1048,8 +1203,7 @@ function buildGroupChartSVG(svg, opts){
   const layers = {};
   gNodes.forEach(n=>{ const d=depth[n.id]; (layers[d]=layers[d]||[]).push(n.id); });
   const maxDepth = Math.max(...Object.keys(layers).map(Number));
-  const maxPerLayer = Math.max(...Object.values(layers).map(a=>a.length));
-  const W = Math.max(minW, (maxPerLayer+1)*nodeGapX);
+  for(let d=0; d<=maxDepth; d++) layers[d] = layers[d]||[];
 
   // node box heights, computed up front (before row spacing) so tall, multi-line boxes get
   // properly reserved room rather than a fixed single-line assumption.
@@ -1065,6 +1219,60 @@ function buildGroupChartSVG(svg, opts){
   });
   function maxHeightInLayer(ids){ return Math.max(NODE_H_BASE, ...ids.map(id=>nodeH[id])); }
 
+  // ---- Horizontal placement: each box sits under the owners that hold it (and each owner over
+  // what it holds), packed with a fixed minimum gap — instead of spreading every row evenly
+  // across the full width. Row 0 keeps the order set with the ▲/▼ buttons; deeper rows are
+  // ordered by where their owners sit, which removes most crossing arrows. ----
+  const X = {};
+  layers[0].forEach((id,i)=>X[id]=i*nodeGapX);
+  for(let d=1; d<=maxDepth; d++){
+    const mean = id=>{ const ps=incoming[id].filter(p=>X[p]!==undefined); return ps.length ? ps.reduce((s,p)=>s+X[p],0)/ps.length : 0; };
+    layers[d] = layers[d].map((id,i)=>({id,i,m:mean(id)})).sort((a,b)=>a.m-b.m||a.i-b.i).map(o=>o.id);
+    layers[d].forEach((id,i)=>X[id]=i*nodeGapX);
+  }
+  function pack(ids, desired){
+    const n=ids.length; if(!n) return;
+    const L=[], Rr=[];
+    for(let i=0;i<n;i++) L[i] = i ? Math.max(desired[i], L[i-1]+nodeGapX) : desired[i];
+    for(let i=n-1;i>=0;i--) Rr[i] = i<n-1 ? Math.min(desired[i], Rr[i+1]-nodeGapX) : desired[i];
+    const res = L.map((l,i)=>(l+Rr[i])/2);
+    for(let i=1;i<n;i++) res[i] = Math.max(res[i], res[i-1]+nodeGapX);
+    ids.forEach((id,i)=>X[id]=res[i]);
+  }
+  const avg = arr=>arr.reduce((s,v)=>s+v,0)/arr.length;
+  for(let iter=0; iter<8; iter++){
+    for(let d=1; d<=maxDepth; d++){
+      const des = layers[d].map(id=>avg(incoming[id].map(p=>X[p])));
+      const idx = layers[d].map((id,i)=>({id,des:des[i],x:X[id]})).sort((a,b)=>a.des-b.des||a.x-b.x);
+      layers[d] = idx.map(o=>o.id);
+      pack(layers[d], idx.map(o=>o.des));
+    }
+    for(let d=maxDepth-1; d>=0; d--){
+      // a parent sits centred over the span of what it holds (tidy-tree style)
+      pack(layers[d], layers[d].map(id=>{ const xs = outgoing[id].map(c=>X[c]); return xs.length ? (Math.min(...xs)+Math.max(...xs))/2 : X[id]; }));
+    }
+  }
+  // half-width each party needs: its box, or a longer relationship label hanging under it
+  const halfW = {};
+  gNodes.forEach(n=>{
+    const types = [...new Set(gEdges.filter(e=>e.from===n.id && !ownershipTypes.includes(e.type)).map(e=>e.type))];
+    halfW[n.id] = Math.max(NODE_W/2, ...types.map(t=>(edgeMeta(t).label.length*(OTHER_FONT*0.6)+10)/2));
+  });
+  const minX = Math.min(...gNodes.map(n=>X[n.id]-halfW[n.id]));
+  const maxX = Math.max(...gNodes.map(n=>X[n.id]+halfW[n.id]));
+  const contentW = (maxX-minX) + 2*MARGIN;
+  const W = Math.max(minW, contentW);
+  const offX = (W-contentW)/2 + MARGIN - minX;
+
+  const defs = el('defs', {});
+  svg.appendChild(defs);
+
+  // legend ("Key") across the top, so it is in view without scrolling
+  let legendH = 0;
+  if(showLegend){
+    legendH = drawLegend(svg, defs, MARGIN/2, 14, W-MARGIN, LEGEND_FONT, reId) + 14;
+  }
+
   // How many distinct non-ownership relationship labels (close family / KMP / benefit plan /
   // KMP services) sit stacked below a given node — used to size the gap after its layer.
   const otherTypesByFrom = {};
@@ -1074,198 +1282,236 @@ function buildGroupChartSVG(svg, opts){
     if(!arr.includes(e.type)) arr.push(e.type);
   });
   function labelCountFor(id){ return Math.min(4, (otherTypesByFrom[id]||[]).length); }
+  // Room for staggered % labels when several owners point at the same box.
+  function pctCountInto(ids){ return Math.max(0, ...ids.map(id=>gEdges.filter(e=>e.to===id && e.pct && ownershipTypes.includes(e.type)).length)); }
 
-  // The gap between two layers is only as big as it needs to be: half the old fixed gap when
-  // nothing but an ownership arrow (with its %) runs through it, growing per stacked label
-  // beneath it, up to the worst case of all 4 possible non-ownership labels. Row centers are
-  // spaced using each row's own tallest box (not a fixed height), so a 2-3 line name never
-  // encroaches on the gap reserved for the row below it.
   const layerHeights = [];
-  for(let d=0; d<=maxDepth; d++) layerHeights[d] = maxHeightInLayer(layers[d]||[]);
-
+  for(let d=0; d<=maxDepth; d++) layerHeights[d] = maxHeightInLayer(layers[d]);
   const layerY = [];
-  let cursorY = padTop + layerHeights[0]/2;
+  let cursorY = padTop + legendH + layerHeights[0]/2;
   for(let d=0; d<=maxDepth; d++){
     layerY[d] = cursorY;
-    const idsInLayer = layers[d]||[];
-    const maxLabels = Math.max(0, ...idsInLayer.map(labelCountFor));
-    const gap = BASE_GAP + maxLabels*LABEL_STEP;
+    const maxLabels = Math.max(0, ...layers[d].map(labelCountFor));
+    const extraPct = d<maxDepth ? Math.max(0, pctCountInto(layers[d+1])-2) * PCT_FONT*1.2 : 0;
+    const gap = BASE_GAP + maxLabels*LABEL_STEP + extraPct;
     if(d < maxDepth) cursorY += layerHeights[d]/2 + gap + layerHeights[d+1]/2;
   }
-  const bottomIds = layers[maxDepth]||[];
-  const bottomMaxLabels = Math.max(0, ...bottomIds.map(labelCountFor));
+  const bottomMaxLabels = Math.max(0, ...layers[maxDepth].map(labelCountFor));
   const H = layerY[maxDepth] + layerHeights[maxDepth]/2 + BASE_GAP + bottomMaxLabels*LABEL_STEP + 10;
 
   svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
   svg.setAttribute('width', W);
   svg.setAttribute('height', H);
 
-  const defs = el('defs', {});
-  svg.appendChild(defs);
-
   const pos = {};
-  for(let d=0; d<=maxDepth; d++){
-    const ids = (layers[d]||[]).slice();
-    if(d>0){
-      // Barycenter ordering: place each node near the average x of the parent(s) that
-      // own/control it, so a branch stays visually grouped under its own parent instead
-      // of being interleaved with an unrelated branch that happens to share the same layer.
-      ids.sort((a,b)=>{
-        const pa = incoming[a]||[], pb = incoming[b]||[];
-        const avgA = pa.length ? pa.reduce((s,p)=>s+(pos[p]?pos[p].x:0),0)/pa.length : Number.MAX_SAFE_INTEGER;
-        const avgB = pb.length ? pb.reduce((s,p)=>s+(pos[p]?pos[p].x:0),0)/pb.length : Number.MAX_SAFE_INTEGER;
-        return avgA-avgB;
-      });
-    }
-    const count = ids.length;
-    ids.forEach((id,i)=>{
-      pos[id] = { x: W*(i+1)/(count+1), y: layerY[d] };
-    });
-  }
+  for(let d=0; d<=maxDepth; d++) layers[d].forEach(id=>{ pos[id] = {x:X[id]+offX, y:layerY[d]}; });
+  const box = id=>({x:pos[id].x-NODE_W/2, y:pos[id].y-nodeH[id]/2, w:NODE_W, h:nodeH[id]});
 
-  const ownershipEdges = gEdges.filter(e=>ownershipTypes.includes(e.type));
-  const otherEdges = gEdges.filter(e=>!ownershipTypes.includes(e.type));
+  const ownershipEdges = gEdges.filter(e=>ownershipTypes.includes(e.type) && pos[e.from] && pos[e.to]);
+  const otherEdges = gEdges.filter(e=>!ownershipTypes.includes(e.type) && pos[e.from] && pos[e.to]);
 
-  // 1) ownership lines only — no text yet, so nothing can bury a label under a shape
-  // drawn later. These go straight from the owner's box to the owned entity's box.
-  ownershipEdges.forEach(e=>{
-    const meta = edgeMeta(e.type);
-    const p1 = pos[e.from], p2 = pos[e.to];
-    if(!p1||!p2) return;
-    const dx = p2.x-p1.x, dy = p2.y-p1.y;
-    const start = clipToBox(p1.x,p1.y, dx,dy, NODE_W/2, nodeH[e.from]/2);
-    const end = clipToBox(p2.x,p2.y, -dx,-dy, NODE_W/2, nodeH[e.to]/2);
-    const markerId = ensureArrowMarker(defs, meta.color);
-    svg.appendChild(el('line',{x1:start.x,y1:start.y,x2:end.x,y2:end.y,stroke:meta.color,'stroke-width':2,'marker-end':`url(#${markerId})`}));
-  });
-
-  // 2) node boxes + names
-  gNodes.forEach(n=>{
-    const p = pos[n.id]; if(!p) return;
-    const isPerson = n.kind==='person';
-    const lines = nodeLines[n.id];
-    const h = nodeH[n.id];
-    svg.appendChild(el('rect',{x:p.x-NODE_W/2,y:p.y-h/2,width:NODE_W,height:h,rx:isPerson?h/2:5,fill:isPerson?'#fff':'#1B2A45',stroke:isPerson?'#6B4E9E':'#B8892C','stroke-width':1.5}));
-    const startY = p.y - (lines.length-1)*5.5 + 3;
-    lines.forEach((ln, li)=>{
-      const label = el('text',{x:p.x,y:startY+li*11,'text-anchor':'middle','font-family':'IBM Plex Sans, sans-serif','font-size':NODE_FONT,'font-weight':600,fill:isPerson?'#1B2A45':'#F7F2E7'});
-      label.textContent = ln;
-      svg.appendChild(label);
-    });
-  });
-
-  // 3) non-ownership relationship labels (KMP / close family / benefit plan / KMP
-  // services) are stacked vertically below the box of whoever is DOING the thing —
-  // one under another, never side-by-side. If the same person/entity does the SAME
-  // thing to several targets (e.g. is KMP of two different entities), that's ONE
-  // label with several arrows fanning out from it, not a repeated label per target.
-  const placedRects = [];
-  gNodes.forEach(n=>{
-    const p = pos[n.id]; if(!p) return;
-    const h = nodeH[n.id];
-    placedRects.push({x:p.x-NODE_W/2, y:p.y-h/2, w:NODE_W, h:h});
-  });
-
-  const groupsByFrom = {}; // fromId -> [{type, edges:[...]}]
+  // ---- non-ownership relationship labels (KMP / close family / benefit plan / KMP services)
+  // are stacked below the box of whoever is DOING the thing. If the same party does the SAME
+  // thing to several targets, that's ONE label with several arrows fanning out from it. ----
+  const boxRects = gNodes.map(n=>Object.assign({id:n.id}, box(n.id)));
+  const placedRects = boxRects.map(r=>({x:r.x, y:r.y, w:r.w, h:r.h}));
+  const groupsByFrom = {};
   otherEdges.forEach(e=>{
     const arr = groupsByFrom[e.from] = groupsByFrom[e.from] || [];
     let grp = arr.find(g=>g.type===e.type);
     if(!grp){ grp = {type:e.type, edges:[]}; arr.push(grp); }
     grp.edges.push(e);
   });
-  const otherLabelPos = {}; // "fromId|type" -> {x,y,w,h,color,text,edges}
+  const otherLabels = [];
   Object.keys(groupsByFrom).forEach(fromId=>{
-    const groups = groupsByFrom[fromId];
     const p1 = pos[fromId];
-    if(!p1) return;
-    groups.forEach((grp,i)=>{
+    groupsByFrom[fromId].forEach((grp,i)=>{
       const meta = edgeMeta(grp.type);
       const estW = meta.label.length * (OTHER_FONT*0.6) + 10;
       const estH = OTHER_FONT*1.6;
       const lx = p1.x;
       const ly = p1.y + nodeH[fromId]/2 + 17 + i*(estH+3);
       const ny = findClearSpot(placedRects, lx, ly, estW, estH, BASE_GAP*0.55);
-      placedRects.push({x:lx-estW/2, y:ny-OTHER_FONT*0.95, w:estW, h:estH});
-      otherLabelPos[fromId+'|'+grp.type] = {x:lx, y:ny, w:estW, h:estH, color:meta.color, text:meta.label, edges:grp.edges};
+      const r = {x:lx-estW/2, y:ny-OTHER_FONT*0.95, w:estW, h:estH};
+      placedRects.push(r);
+      otherLabels.push({fromId, x:lx, y:ny, w:estW, h:estH, rect:r, color:meta.color, text:meta.label, edges:grp.edges});
     });
   });
 
-  // arrows start at the shared label bubble's edge and fan out to every applicable target box
-  Object.keys(otherLabelPos).forEach(key=>{
-    const lp = otherLabelPos[key];
+  // ---- ownership arrows: each arrow gets its own entry point along the top of the box it points
+  // at (ordered left→right like the owners above), and its own exit point along the bottom of the
+  // owner, so arrows never pile into one spot and every % can sit on its own arrow. ----
+  const inPort = {}, outPort = {};
+  gNodes.forEach(n=>{
+    const ins = ownershipEdges.filter(e=>e.to===n.id && pos[e.from].y < pos[n.id].y-1).sort((a,b)=>pos[a.from].x-pos[b.from].x);
+    const b = box(n.id);
+    ins.forEach((e,i)=>{ inPort[e.id] = {x: ins.length===1 ? pos[n.id].x : b.x + NODE_W*0.15 + i*(NODE_W*0.7/(ins.length-1)), y:b.y}; });
+    const outs = ownershipEdges.filter(e=>e.from===n.id && pos[e.to].y > pos[n.id].y+1).sort((a,b2)=>pos[a.to].x-pos[b2.to].x);
+    outs.forEach((e,i)=>{ outPort[e.id] = {x: outs.length===1 ? pos[n.id].x : b.x + NODE_W*0.15 + i*(NODE_W*0.7/(outs.length-1)), y:b.y+b.h}; });
+  });
+  const rows = [];
+  for(let d=0; d<=maxDepth; d++) if(layers[d].length) rows.push({y:layerY[d], boxes:layers[d].map(id=>box(id)).sort((p,q)=>p.x-q.x)});
+  const bounds = {x0:4, x1:W-4, y0:padTop+legendH-14, y1:H-4};
+  const routes = [];
+  ownershipEdges.forEach(e=>{
+    const p1 = pos[e.from], p2 = pos[e.to];
+    const a = outPort[e.id] || clipToBox(p1.x,p1.y, p2.x-p1.x,p2.y-p1.y, NODE_W/2, nodeH[e.from]/2);
+    const b = inPort[e.id]  || clipToBox(p2.x,p2.y, p1.x-p2.x,p1.y-p2.y, NODE_W/2, nodeH[e.to]/2);
+    const obstacles = boxRects.filter(r=>r.id!==e.from && r.id!==e.to).map(r=>Object.assign({weight:10}, r)).concat(otherLabels.filter(l=>l.fromId!==e.from).map(l=>l.rect));
+    const r = routeEdge(a, b, obstacles, bounds, rows);
+    routes.push(Object.assign(r, {e, kind:'own', color:edgeMeta(e.type).color}));
+  });
+  otherLabels.forEach(lp=>{
     lp.edges.forEach(e=>{
       const p2 = pos[e.to];
-      if(!p2) return;
-      const dx = p2.x-lp.x, dy = p2.y-lp.y;
-      const start = clipToBox(lp.x, lp.y, dx, dy, lp.w/2, lp.h/2);
-      const end = clipToBox(p2.x, p2.y, -dx, -dy, NODE_W/2, nodeH[e.to]/2);
-      const markerId = ensureArrowMarker(defs, lp.color);
-      svg.appendChild(el('line',{x1:start.x,y1:start.y,x2:end.x,y2:end.y,stroke:lp.color,'stroke-width':1.5,'stroke-dasharray':'4 3', opacity:0.85, 'marker-end':`url(#${markerId})`}));
+      let a = clipToBox(lp.x, lp.y, p2.x-lp.x, p2.y-lp.y, lp.w/2, lp.h/2);
+      let b = clipToBox(p2.x, p2.y, lp.x-p2.x, lp.y-p2.y, NODE_W/2, nodeH[e.to]/2);
+      const obstacles = boxRects.filter(r=>r.id!==e.to).map(r=>Object.assign({weight:10}, r)).concat(otherLabels.filter(l=>l!==lp).map(l=>l.rect));
+      let r = routeEdge(a, b, obstacles, bounds, rows);
+      if(r.segs.length>1 || r.bend){ // re-aim both ends along the curve's own direction so the arrowhead meets the box edge cleanly
+        const cA = r.bend || r.segs[0].p2, cB = r.bend || r.segs[r.segs.length-1].p1;
+        const na = clipToBox(lp.x, lp.y, cA.x-lp.x, cA.y-lp.y, lp.w/2, lp.h/2), nb = clipToBox(p2.x, p2.y, cB.x-p2.x, cB.y-p2.y, NODE_W/2, nodeH[e.to]/2);
+        let r2;
+        if(r.bend) r2 = quadRoute(na, r.bend, nb);
+        else { const pts=[na]; r.segs.forEach((sg,i)=>{ if(i) pts.push(sg.p1); }); pts.push(nb); r2 = splineRoute(pts); }
+        if(routeHits(r2, obstacles, 1, bounds) <= routeHits(r, obstacles, 1, bounds)) r = r2;
+      }
+      routes.push(Object.assign(r, {e, kind:'other', color:lp.color}));
     });
   });
 
-  // labels drawn on top of their arrows' starting points, so each arrow visually emerges from its label
-  Object.keys(otherLabelPos).forEach(key=>{
-    const lp = otherLabelPos[key];
-    labelWithBackdrop(svg, lp.x, lp.y, lp.text, lp.color, OTHER_FONT, 600);
+  // 1) arrows first, so boxes and labels are drawn on top of them
+  routes.forEach(r=>{
+    const markerId = ensureArrowMarker(defs, r.color);
+    const attrs = {d:pathD(r), fill:'none', stroke:r.color, 'marker-end':`url(#${markerId})`, 'data-edge':r.e.id, 'data-kind':r.kind};
+    if(r.kind==='own'){ attrs['stroke-width'] = 2; }
+    else { attrs['stroke-width'] = 1.5; attrs['stroke-dasharray'] = '4 3'; attrs.opacity = 0.85; }
+    svg.appendChild(el('path', attrs));
   });
 
-  // 4) % labels sit just above the child entity's box (the one being owned/controlled),
-  // spread out horizontally when several owners point at the same entity. These only ever
-  // nudge upward if crowded, so they can never end up pushed down past the box's own top edge.
-  function placeLabel(mx, my, text, color, fontSize, weight){
-    const estW = text.length * (fontSize*0.62) + 10;
-    const estH = fontSize*1.5;
-    const pad = 3;
-    const hits = (x,y)=>placedRects.some(r=>!(x+estW/2+pad <= r.x || x-estW/2-pad >= r.x+r.w || y-fontSize*0.95+estH+pad <= r.y || y-fontSize*0.95-pad >= r.y+r.h));
-    let px = mx, ny = findClearSpotUpward(placedRects, mx, my, estW, estH, BASE_GAP*0.55);
-    if(hits(px, ny)){
-      // No room straight above the box (tight layouts, e.g. the compact PDF chart) — slide sideways instead
-      // of printing the % on top of another label.
-      const step = estW*0.55 + 4;
-      const cands = [];
-      for(let k=1; k<=4; k++){ cands.push([mx+k*step, my], [mx-k*step, my]); }
-      const free = cands.find(([x,y])=>!hits(x,y));
-      if(free){ px = free[0]; ny = free[1]; }
+  // 2) node boxes + names (the reporting entity is drawn in gold with an outer ring)
+  gNodes.forEach(n=>{
+    const p = pos[n.id];
+    const isPerson = n.kind==='person';
+    const isRE = n.id===reId;
+    const lines = nodeLines[n.id];
+    const h = nodeH[n.id];
+    if(isRE){
+      svg.appendChild(el('rect',{x:p.x-NODE_W/2-4,y:p.y-h/2-4,width:NODE_W+8,height:h+8,rx:8,fill:'none',stroke:'#B8892C','stroke-width':1.5,'data-re-ring':'1'}));
     }
-    placedRects.push({x:px-estW/2, y:ny-fontSize*0.95, w:estW, h:estH});
-    labelWithBackdrop(svg, px, ny, text, color, fontSize, weight);
-  }
-  const pctByTarget = {};
-  ownershipEdges.filter(e=>e.pct).forEach(e=>{ (pctByTarget[e.to]=pctByTarget[e.to]||[]).push(e); });
-  Object.keys(pctByTarget).forEach(targetId=>{
-    const p2 = pos[targetId];
-    if(!p2) return;
-    // Sort by the source's own x-position so the left-to-right order of the % labels
-    // matches the left-to-right order the arrows actually arrive from.
-    const list = pctByTarget[targetId].slice().sort((a,b)=>{
-      const pa = pos[a.from], pb = pos[b.from];
-      return (pa?pa.x:0) - (pb?pb.x:0);
-    });
-    const n = list.length;
-    list.forEach((e,i)=>{
-      const meta = edgeMeta(e.type);
-      const lx = p2.x + (i - (n-1)/2) * PCT_SPREAD;
-      const ly = p2.y - nodeH[targetId]/2 - 17;
-      placeLabel(lx, ly, e.pct+'%', meta.color, PCT_FONT);
+    svg.appendChild(el('rect',{x:p.x-NODE_W/2,y:p.y-h/2,width:NODE_W,height:h,rx:isPerson?h/2:5,
+      fill:isRE?'#B8892C':(isPerson?'#fff':'#1B2A45'), stroke:isRE?'#8E6A1E':(isPerson?'#6B4E9E':'#B8892C'),'stroke-width':isRE?2:1.5,'data-node':n.id}));
+    const startY = p.y - (lines.length-1)*5.5 + 3;
+    lines.forEach((ln, li)=>{
+      const label = el('text',{x:p.x,y:startY+li*11,'text-anchor':'middle','font-family':'IBM Plex Sans, sans-serif','font-size':NODE_FONT,'font-weight':600,fill:isRE?'#1B2A45':(isPerson?'#1B2A45':'#F7F2E7'),'data-node-text':n.id});
+      label.textContent = ln;
+      svg.appendChild(label);
     });
   });
+
+  // 3) relationship labels on top of their arrows' starting points
+  otherLabels.forEach(lp=>labelWithBackdrop(svg, lp.x, lp.y, lp.text, lp.color, OTHER_FONT, 600));
+
+  // 4) % labels sit ON their own arrow, just above the arrowhead, so it is always clear which
+  // arrow a % belongs to. If that spot is taken, the label slides back up along the same arrow.
+  routes.forEach(r=>{ // keep every arrowhead visible
+    const q = routePoint(r, 0.995), dx = r.b.x-q.x, dy = r.b.y-q.y, l = Math.hypot(dx,dy)||1;
+    const cx = r.b.x - dx/l*7, cy = r.b.y - dy/l*7;
+    placedRects.push({x:cx-7, y:cy-7, w:14, h:14, arrowhead:true});
+  });
+  const otherPts = [];
+  routes.forEach(r=>{ for(let i=0;i<=80;i++){ const q = routePoint(r, i/80); otherPts.push({x:q.x, y:q.y, route:r}); } });
+  routes.filter(r=>r.kind==='own' && r.e.pct).forEach(r=>{
+    const text = r.e.pct+'%';
+    const estW = text.length*(PCT_FONT*0.62)+10, estH = PCT_FONT*1.5;
+    const pts = []; let L = 0;
+    for(let i=0;i<=60;i++){ const p = routePoint(r, i/60); if(i) L += Math.hypot(p.x-pts[i-1].x, p.y-pts[i-1].y); pts.push(Object.assign(p,{s:L})); }
+    const at = dist=>{ const target = L-dist; let k = pts.findIndex(p=>p.s>=target); if(k<0) k = pts.length-1; return pts[Math.max(0,k)]; };
+    const rectAt = p=>({x:p.x-estW/2, y:p.y+PCT_FONT*0.2-PCT_FONT*0.95, w:estW, h:estH});
+    const hit = (rr,q,g)=>!(rr.x+rr.w+g<=q.x || rr.x-g>=q.x+q.w || rr.y+rr.h+g<=q.y || rr.y-g>=q.y+q.h);
+    // Score each spot along this arrow: never on a box or another label, preferably not on
+    // another arrow's line (it would be unclear which arrow the % belongs to), and as close
+    // to its own arrowhead as possible.
+    let best = null, bestCost = Infinity;
+    const start = 12+estH/2+4;
+    for(let dist = start; dist < L-6; dist += 3){
+      const p = at(dist), rr = rectAt(p);
+      let cost = (dist-start)*0.02;
+      placedRects.forEach(q=>{ if(hit(rr,q,2)) cost += q.arrowhead ? 40 : 100; });
+      otherPts.forEach(op=>{ if(op.route!==r && op.x>rr.x-1 && op.x<rr.x+rr.w+1 && op.y>rr.y-1 && op.y<rr.y+rr.h+1) cost += 3; });
+      if(cost < bestCost){ bestCost = cost; best = p; }
+      if(cost <= (dist-start)*0.02 + 1e-9) break;   // first fully clear spot is the closest one
+    }
+    if(!best) best = at(Math.min(L*0.5, start));
+    const rr = rectAt(best);
+    placedRects.push(rr);
+    labelWithBackdrop(svg, best.x, best.y+PCT_FONT*0.2, text, r.color, PCT_FONT);
+    svg.lastChild.setAttribute('data-pct', r.e.id);
+    svg.lastChild.previousSibling.setAttribute('data-pct', r.e.id);
+  });
+
+  const reRing = reId && pos[reId] ? [{x:pos[reId].x-NODE_W/2-6, y:pos[reId].y-nodeH[reId]/2-6, w:NODE_W+12, h:nodeH[reId]+12}] : [];
+  const boxesPadded = boxRects.map(r=>({x:r.x-5, y:r.y-5, w:r.w+10, h:r.h+10})).concat(reRing);
+  return {W, H, rects: placedRects.filter(q=>!q.arrowhead).concat(boxesPadded), boxes: boxesPadded};
 }
 
 function renderGroupChart(){
-  buildGroupChartSVG(document.getElementById('groupChart'));
+  const reSel = document.getElementById('reSelect');
+  buildGroupChartSVG(document.getElementById('groupChart'), {reId: reSel ? reSel.value : null});
 }
 
-// A more compact layout profile used only for the PDF export, so a large structure has a
-// better chance of staying readable when the whole chart is scaled to fit one page.
-function buildChartSvgForExport(){
+// A more compact layout profile used only for the PDF export. The legend is drawn separately
+// on every chart page of the PDF, so it is left out of the chart picture itself.
+function buildChartSvgForExport(reId){
   const svg = document.createElementNS(svgNS, 'svg');
-  buildGroupChartSVG(svg, {
+  const geo = buildGroupChartSVG(svg, {
     NODE_W: 88, NODE_H_BASE: 26, NODE_FONT: 7.5, MAX_CHARS: 17,
-    nodeGapX: 118, padTop: 42, BASE_GAP: 48, LABEL_STEP: 17,
-    OTHER_FONT: 7.5, PCT_FONT: 8, PCT_SPREAD: 58, minW: 600
+    nodeGapX: 118, padTop: 28, BASE_GAP: 48, LABEL_STEP: 17,
+    OTHER_FONT: 7.5, PCT_FONT: 8, minW: 300, reId, legend:false
   });
-  return svg;
+  return {svg, geo};
+}
+
+// Splits a W×H chart into page-sized parts. Each cut goes in a clear gap (never through a box or
+// label) wherever such a gap exists. When no clear line exists — e.g. rows of a very wide chart
+// whose boxes don't line up — neighbouring parts overlap slightly so that every box crossing the
+// cut is printed whole on both sides, rather than being sliced in two.
+function planChartTiles(W, H, rects, capW, capH, boxRects){
+  boxRects = boxRects || [];
+  function spans(total, cap, all, boxes){
+    const out = [];
+    let start = 0;
+    const crossing = (c)=>boxes.filter(([a,b])=>c > a+0.5 && c < b-0.5);
+    while(true){
+      if(total - start <= cap + 0.5){ out.push([start, total]); break; }
+      const lo = start + cap*0.45, hi = start + cap;
+      let pick = null;
+      for(let c = Math.floor(hi); c >= lo; c -= 2){ // 1st choice: a line clear of everything
+        if(!all.some(([a,b])=>c > a-3 && c < b+3)){ pick = {end:c, next:c}; break; }
+      }
+      if(!pick){ // 2nd choice: overlap the parts around the boxes the line would cross
+        let bestCost = Infinity;
+        for(let c = Math.floor(hi); c >= lo; c -= 2){
+          let end = c, next = c, grew = true;
+          while(grew){ grew = false;
+            boxes.forEach(([a,b])=>{ if(end > a+0.5 && end < b-0.5){ end = b+2; grew = true; } if(next > a+0.5 && next < b-0.5){ next = a-2; grew = true; } });
+          }
+          if(end - start > cap + 0.5 || next <= start + 1) continue;
+          const cost = (end-next) + all.filter(([a,b])=>c > a && c < b).length*5;
+          if(cost < bestCost){ bestCost = cost; pick = {end, next}; }
+        }
+      }
+      if(!pick) pick = {end:hi, next:hi}; // nothing fits: plain cut (box wider than a page)
+      out.push([start, pick.end]); start = pick.next;
+    }
+    return out;
+  }
+  const xr = spans(W, capW, rects.map(r=>[r.x, r.x+r.w]), boxRects.map(r=>[r.x, r.x+r.w]));
+  const yr = spans(H, capH, rects.map(r=>[r.y, r.y+r.h]), boxRects.map(r=>[r.y, r.y+r.h]));
+  const tiles = [];
+  for(let r=0; r<yr.length; r++) for(let c=0; c<xr.length; c++)
+    tiles.push({x:xr[c][0], y:yr[r][0], w:xr[c][1]-xr[c][0], h:yr[r][1]-yr[r][0], row:r+1, col:c+1, rows:yr.length, cols:xr.length});
+  return tiles;
 }
 
 function getEffectiveEdges(){
@@ -1607,7 +1853,7 @@ document.getElementById('downloadPdfBtn').addEventListener('click', async ()=>{
   // compact chart at this resolution lands in the low single-digit MB range — well under
   // the old multi-page tiled PNG approach (~25MB) but far sharper than the earlier
   // over-compressed JPEG pass.
-  async function svgToImage(svgEl, scale){
+  async function svgToImage(svgEl, scale, bg){
     const svgData = new XMLSerializer().serializeToString(svgEl);
     const svgBlob = new Blob([svgData], {type:'image/svg+xml;charset=utf-8'});
     const url = URL.createObjectURL(svgBlob);
@@ -1616,7 +1862,7 @@ document.getElementById('downloadPdfBtn').addEventListener('click', async ()=>{
     const canvas = document.createElement('canvas');
     canvas.width = img.width*scale; canvas.height = img.height*scale;
     const ctx = canvas.getContext('2d');
-    ctx.fillStyle = '#F7F2E7'; ctx.fillRect(0,0,canvas.width,canvas.height);
+    ctx.fillStyle = bg || '#F7F2E7'; ctx.fillRect(0,0,canvas.width,canvas.height);
     ctx.drawImage(img,0,0,canvas.width,canvas.height);
     URL.revokeObjectURL(url);
     return { dataUrl: canvas.toDataURL('image/png'), ratio: canvas.width/canvas.height };
@@ -1681,24 +1927,67 @@ document.getElementById('downloadPdfBtn').addEventListener('click', async ()=>{
   if(whH > whMaxH){ whH = whMaxH; whW = whH*wheelImg.ratio; }
   doc.addImage(wheelImg.dataUrl, 'PNG', (pageW-whW)/2, 96, whW, whH);
 
-  // --- Page 2: the group structure chart, always on one page. A separate, more compact
-  // layout (smaller boxes/fonts/spacing) is built just for this export, then the whole
-  // thing is scaled to fill the page edge-to-edge — a large structure prints smaller
-  // rather than spilling across several pages.
-  doc.addPage('a4','landscape');
-  const marginX = 14, marginTop = 72, marginBottom = 56;
+  // --- Group structure chart page(s). A separate, more compact layout is built just for the
+  // export. A chart that still reads well when scaled to one page stays on one page; a bigger one
+  // is printed at a readable size and split into parts, with every cut placed in a clear gap
+  // between rows/columns (never through a box or label). Each part repeats the title, the
+  // reporting entity and the key, and says which part continues where. ---
+  const marginX = 14, marginBottom = 58;
   const usableWpt = pageW - marginX*2;
-  const usableHpt = pageH - marginTop - marginBottom;
-  const chartImg = await svgToImage(buildChartSvgForExport(), 2.2);
-
-  doc.setFont('helvetica','bold'); doc.setFontSize(16); doc.setTextColor(27,42,69);
-  doc.text('IAS 24 — Group Structure', 36, 36);
-  doc.setFont('helvetica','normal'); doc.setFontSize(10); doc.setTextColor(90,100,120);
-  doc.text('Reporting entity: ' + lastAnalysis.reName, 36, 52);
-
-  let drawW = usableWpt, drawH = drawW/chartImg.ratio;
-  if(drawH > usableHpt){ drawH = usableHpt; drawW = drawH*chartImg.ratio; }
-  doc.addImage(chartImg.dataUrl, 'PNG', marginX + (usableWpt-drawW)/2, marginTop, drawW, drawH);
+  const LEG_SCALE = 0.8;
+  const legend = buildLegendSVG(Math.round((pageW-72)/LEG_SCALE), 9, lastAnalysis.reId);
+  const legendImg = await svgToImage(legend.svg, 3, '#FFFFFF');
+  const legendWpt = (pageW-72), legendHpt = legend.h*LEG_SCALE;
+  const chartTop = 62 + legendHpt + 8;
+  const usableHpt = pageH - chartTop - marginBottom;
+  const exp = buildChartSvgForExport(lastAnalysis.reId);
+  const CW = exp.geo.W, CH = exp.geo.H;
+  const S_MIN = 0.73;   // below this the 7.5px box text would print smaller than ~5.5pt
+  const S_MAX = 1.5;    // a small chart is enlarged, but not blown up
+  const sFit = Math.min(usableWpt/CW, usableHpt/CH);
+  let s, tiles;
+  if(sFit >= S_MIN){
+    s = Math.min(sFit, S_MAX);
+    tiles = [{x:0, y:0, w:CW, h:CH, row:1, col:1, rows:1, cols:1}];
+  } else {
+    s = Math.max(S_MIN, Math.min(usableWpt/CW, S_MAX));
+    tiles = planChartTiles(CW, CH, exp.geo.rects, usableWpt/s, usableHpt/s, exp.geo.boxes);
+  }
+  const partNo = (r,c,cols)=>(r-1)*cols + c;
+  for(let i=0; i<tiles.length; i++){
+    const t = tiles[i];
+    const part = exp.svg.cloneNode(true);
+    part.setAttribute('viewBox', `${t.x} ${t.y} ${t.w} ${t.h}`);
+    part.setAttribute('width', t.w); part.setAttribute('height', t.h);
+    const img = await svgToImage(part, Math.min(3, Math.max(2.2, 3*s)));
+    doc.addPage('a4','landscape');
+    doc.setFont('helvetica','bold'); doc.setFontSize(16); doc.setTextColor(27,42,69);
+    doc.text('IAS 24 — Group Structure' + (tiles.length>1 ? '  (part ' + (i+1) + ' of ' + tiles.length + ')' : ''), 36, 36);
+    doc.setFont('helvetica','normal'); doc.setFontSize(10); doc.setTextColor(90,100,120);
+    doc.text('Reporting entity: ' + lastAnalysis.reName, 36, 52);
+    doc.addImage(legendImg.dataUrl, 'PNG', 36, 60, legendWpt, legendHpt, undefined, 'FAST');
+    const drawW = t.w*s, drawH = t.h*s;
+    const x0 = tiles.length===1 ? marginX + (usableWpt-drawW)/2 : marginX;
+    doc.addImage(img.dataUrl, 'PNG', x0, chartTop, drawW, drawH, undefined, 'FAST');
+    if(tiles.length>1){
+      const notes = ['Large chart printed in ' + tiles.length + ' parts (' + t.rows + ' row' + (t.rows>1?'s':'') + ' x ' + t.cols + ' column' + (t.cols>1?'s':'') + '). This is row ' + t.row + ', column ' + t.col + '.'];
+      const cont = [];
+      if(t.col < t.cols) cont.push('to the right on part ' + partNo(t.row, t.col+1, t.cols));
+      if(t.row < t.rows) cont.push('below on part ' + partNo(t.row+1, t.col, t.cols));
+      if(t.col > 1) cont.push('to the left on part ' + partNo(t.row, t.col-1, t.cols));
+      if(t.row > 1) cont.push('above on part ' + partNo(t.row-1, t.col, t.cols));
+      if(cont.length) notes.push('Arrows that run off an edge continue ' + cont.join(', ') + '.');
+      doc.setFont('helvetica','italic'); doc.setFontSize(8); doc.setTextColor(142,106,30);
+      doc.text(notes.join('  '), 36, pageH-44, {maxWidth: pageW-72});
+      // thin gold marks on the edges where the chart continues
+      doc.setDrawColor(184,137,44); doc.setLineWidth(1.2); doc.setLineDashPattern([3,3],0);
+      if(t.col < t.cols) doc.line(x0+drawW, chartTop, x0+drawW, chartTop+drawH);
+      if(t.row < t.rows) doc.line(x0, chartTop+drawH, x0+drawW, chartTop+drawH);
+      if(t.col > 1) doc.line(x0, chartTop, x0, chartTop+drawH);
+      if(t.row > 1) doc.line(x0, chartTop, x0+drawW, chartTop);
+      doc.setLineDashPattern([],0);
+    }
+  }
 
   // --- Results page: results table ---
   doc.addPage('a4','portrait');
